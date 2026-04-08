@@ -1,0 +1,10 @@
+services:
+  bot:
+    build: .
+    env_file: .env
+    volumes:
+      # БД хранится на хосте, чтобы не терять данные при пересборке
+      - ./data:/app/data
+    environment:
+      - DB_PATH=/app/data/calories.db
+    restart: unless-stopped

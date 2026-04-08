@@ -43,7 +43,7 @@ dp = Dispatcher()
 
 # ── БД ────────────────────────────────────────────────────────────────────────
 
-DB_PATH = "calories.db"
+DB_PATH = os.getenv("DB_PATH", "calories.db")
 
 
 def init_db():
