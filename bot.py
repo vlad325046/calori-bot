@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 from datetime import datetime, timezone, timedelta
+from typing import Optional
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -46,7 +47,7 @@ DB_PATH = "calories.db"
 
 
 def init_db():
-    """Создаёт таблицу при первом запуске."""
+    """Создаёт таблицы при первом запуске."""
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS meals (
@@ -58,6 +59,12 @@ def init_db():
                 fat REAL NOT NULL,
                 carbs REAL NOT NULL,
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS goals (
+                user_id INTEGER PRIMARY KEY,
+                calories INTEGER NOT NULL
             )
         """)
 
@@ -96,6 +103,24 @@ def get_history(user_id: int, limit: int = 10) -> list[dict]:
         {"product": r[0], "calories": r[1], "protein": r[2], "fat": r[3], "carbs": r[4], "time": r[5]}
         for r in rows
     ]
+
+
+def save_goal(user_id: int, calories: int):
+    """Устанавливает дневную цель калорий для пользователя."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO goals (user_id, calories) VALUES (?, ?)",
+            (user_id, calories),
+        )
+
+
+def get_goal(user_id: int) -> Optional[int]:
+    """Возвращает дневную цель калорий или None."""
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute(
+            "SELECT calories FROM goals WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return row[0] if row else None
 
 
 # ── OpenRouter API ────────────────────────────────────────────────────────────
@@ -161,8 +186,36 @@ async def cmd_start(message: Message):
         "👋 Привет! Я бот для трекинга калорий.\n\n"
         "🍽 Просто напиши, что ты съел, и я рассчитаю КБЖУ.\n"
         "📊 /stats — статистика за сегодня\n"
-        "📋 /history — последние 10 записей"
+        "📋 /history — последние 10 записей\n"
+        "🎯 /goal — установить дневную цель калорий"
     )
+
+
+@dp.message(Command("goal"))
+async def cmd_goal(message: Message):
+    """Показывает или устанавливает дневную цель: /goal или /goal 2000"""
+    parts = message.text.split()
+
+    # /goal без аргументов — показать текущую цель
+    if len(parts) < 2:
+        goal = get_goal(message.from_user.id)
+        if goal:
+            await message.answer(f"🎯 Текущая цель: <b>{goal}</b> ккал/день\n\nЧтобы изменить: /goal 2000", parse_mode="HTML")
+        else:
+            await message.answer("🎯 Цель не установлена.\n\nУстанови: /goal 2000")
+        return
+
+    if not parts[1].isdigit():
+        await message.answer("🎯 Укажи цель в ккал, например: /goal 2000")
+        return
+
+    target = int(parts[1])
+    if target < 500 or target > 10000:
+        await message.answer("⚠️ Укажи реалистичную цель (500–10000 ккал).")
+        return
+
+    save_goal(message.from_user.id, target)
+    await message.answer(f"✅ Дневная цель установлена: <b>{target}</b> ккал", parse_mode="HTML")
 
 
 @dp.message(Command("stats"))
@@ -172,15 +225,26 @@ async def cmd_stats(message: Message):
         await message.answer("📭 Сегодня ещё нет записей. Напиши, что ты съел!")
         return
 
-    await message.answer(
-        f"📊 <b>Статистика за сегодня</b>\n\n"
-        f"🔥 Калории: <b>{s['calories']}</b> ккал\n"
-        f"🥩 Белки: <b>{s['protein']:.1f}</b> г\n"
-        f"🧈 Жиры: <b>{s['fat']:.1f}</b> г\n"
-        f"🍞 Углеводы: <b>{s['carbs']:.1f}</b> г\n\n"
-        f"🍽 Приёмов пищи: {s['count']}",
-        parse_mode="HTML",
-    )
+    lines = [
+        f"📊 <b>Статистика за сегодня</b>\n",
+        f"🔥 Калории: <b>{s['calories']}</b> ккал",
+        f"🥩 Белки: <b>{s['protein']:.1f}</b> г",
+        f"🧈 Жиры: <b>{s['fat']:.1f}</b> г",
+        f"🍞 Углеводы: <b>{s['carbs']:.1f}</b> г",
+        f"\n🍽 Приёмов пищи: {s['count']}",
+    ]
+
+    # Прогресс к дневной цели
+    goal = get_goal(message.from_user.id)
+    if goal:
+        pct = min(s['calories'] / goal * 100, 100)
+        filled = round(pct / 10)
+        bar = "▓" * filled + "░" * (10 - filled)
+        status = "✅" if pct >= 100 else "🔄"
+        lines.append(f"\n🎯 Цель: {s['calories']} / {goal} ккал ({pct:.0f}%)")
+        lines.append(f"{status} [{bar}]")
+
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("history"))
@@ -249,6 +313,13 @@ async def handle_food(message: Message):
         )
 
     await wait_msg.edit_text("\n".join(lines), parse_mode="HTML")
+
+    # Уведомление при достижении дневной цели
+    goal = get_goal(message.from_user.id)
+    if goal:
+        today = get_today_stats(message.from_user.id)
+        if today["calories"] >= goal:
+            await message.answer("🎉 <b>Поздравляю!</b> Ты достиг дневной цели по калориям! 🎯", parse_mode="HTML")
 
 
 # ── Запуск ────────────────────────────────────────────────────────────────────
